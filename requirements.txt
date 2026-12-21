@@ -1,0 +1,7 @@
+streamlit>=1.40
+pandas>=2.1
+requests>=2.31
+pydeck>=0.9
+geopandas
+shapely
+networkx
