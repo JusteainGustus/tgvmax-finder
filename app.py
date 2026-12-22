@@ -1,26 +1,15 @@
-
+"""TGV MAX Explorer — exploration des disponibilités TGV MAX (SNCF Open Data)."""
 import hashlib
+import heapq
 import html
+import json
+import math
 import re
 import unicodedata
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-import pandas as pd
-import pydeck as pdk
-import requests
-import streamlit as st
-
-# =============================================================== 1. CONFIG
-BASE = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets"
-FIELDS = ("date,train_no,entity,axe,origine_iata,destination_iata,origine,"
-          "destination,heure_depart,heure_arrivee,od_happy_card")
-PAGE = 100
-import hashlib
-import html
-import re
-import unicodedata
-from datetime import date, datetime, timedelta
-
+import numpy as np
 import pandas as pd
 import pydeck as pdk
 import requests
@@ -39,46 +28,11 @@ DISCLAIMER = ("Données issues de SNCF Open Data — dernière mise à jour selo
               "sur SNCF Connect avant réservation. Le champ « od_happy_card » combine "
               "MAX JEUNE et MAX SENIOR : un trajet signalé n'est pas garanti en MAX JEUNE.")
 
-# Coordonnées ajoutées à la main pour les libellés absents du référentiel des gares.
-# Clé = nom normalisé (voir norm()). À compléter si des gares restent non localisées.
-MANUAL_COORDS = {
-    "PARIS INTRAMUROS": (48.8566, 2.3522),
-}
-ABBR = {"ST": "SAINT", "STE": "SAINTE"}
-JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
-MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
-        "septembre", "octobre", "novembre", "décembre"]
-
-st.set_page_config(page_title="TGV MAX Explorer", page_icon="🚄", layout="wide")
-
-
-# =============================================================== 2. DONNÉES
-def _get(url, params):
-    r = requests.get(url, params=params, timeout=45)
-    r.raise_for_status()
-    return r.json()
-
-
-"""TGV MAX Explorer — exploration des disponibilités TGV MAX (SNCF Open Data)."""
-import hashlib
-import html
-import re
-import unicodedata
-from datetime import date, datetime, timedelta
-
-import pandas as pd
-import pydeck as pdk
-import requests
-import streamlit as st
-
-# =============================================================== 1. CONFIG
-BASE = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets"
-FIELDS = ("date,train_no,entity,axe,origine_iata,destination_iata,origine,"
-          "destination,heure_depart,heure_arrivee,od_happy_card")
-PAGE = 100
-MAX_OFFSET = 10_000
-PANEL_HEIGHT = 640          # hauteur commune de la liste (gauche) et de la carte (droite)
-RETURN_DATES_SHOWN = 6      # nombre de dates affichées avant « Voir plus »
+# Tracé ferroviaire (jeu « Fichier de formes des lignes du Réseau Ferré National »).
+RAIL_DATASET = "formes-des-lignes-du-rfn"
+NODE_DECIMALS = 3           # sommets fusionnés à ~100 m : raccorde les lignes aux jonctions
+SNAP_MAX_KM = 5.0           # distance max gare → voie la plus proche
+ROUTE_COLOR = [61, 44, 141, 200]
 
 # Coordonnées ajoutées à la main pour les libellés absents du référentiel des gares.
 # Clé = nom normalisé (voir norm()). À compléter si des gares restent non localisées.
@@ -268,6 +222,209 @@ def find_itineraries(df, start, end, max_legs, min_wait, max_wait, max_total, ca
     return results
 
 
+# ---------------------------------------------------------------- Réseau ferré
+@dataclass
+class RailGraph:
+    uid: str
+    lat: np.ndarray
+    lon: np.ndarray
+    latl: list
+    lonl: list
+    adj: list               # adj[i] = [(voisin, distance_km), ...]
+    main_idx: np.ndarray    # sommets de la plus grande composante connexe
+    background: list        # tracés allégés de tout le réseau (fond de carte optionnel)
+
+
+def _km(lat1, lon1, lat2, lon2):
+    k = 111.2
+    return k * math.hypot(lat2 - lat1, (lon2 - lon1) * math.cos(math.radians((lat1 + lat2) / 2)))
+
+
+def _lines_of(shape):
+    """Liste de polylignes [[lon, lat], ...] d'un champ geo_shape (Feature ou géométrie nue)."""
+    if isinstance(shape, str):
+        try:
+            shape = json.loads(shape)
+        except ValueError:
+            return []
+    if not isinstance(shape, dict):
+        return []
+    geom = shape.get("geometry") or shape
+    coords, kind = geom.get("coordinates"), geom.get("type")
+    if not coords:
+        return []
+    if kind == "LineString":
+        return [coords]
+    if kind == "MultiLineString":
+        return list(coords)
+    return []
+
+
+def build_rail_graph(rows):
+    """Graphe non orienté : sommet = cellule de ~100 m, arête = segment de voie."""
+    pos, lat, lon, adj, edges, sections = {}, [], [], [], set(), []
+
+    def node(x, y):
+        k = (round(x, NODE_DECIMALS), round(y, NODE_DECIMALS))
+        i = pos.get(k)
+        if i is None:
+            i = pos[k] = len(lat)
+            lat.append(y)
+            lon.append(x)
+            adj.append([])
+        return i
+
+    for r in rows:
+        for line in _lines_of(r.get("geo_shape")):
+            prev, sec = None, []
+            for pt in line:
+                try:
+                    i = node(float(pt[0]), float(pt[1]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if i == prev:
+                    continue
+                if prev is not None:
+                    e = (prev, i) if prev < i else (i, prev)
+                    if e not in edges:
+                        edges.add(e)
+                        w = _km(lat[prev], lon[prev], lat[i], lon[i])
+                        adj[prev].append((i, w))
+                        adj[i].append((prev, w))
+                sec.append(i)
+                prev = i
+            if len(sec) > 1:
+                sections.append(sec)
+
+    # Plus grande composante connexe : évite d'accrocher une gare à un tronçon isolé.
+    n = len(lat)
+    comp, best, c = [-1] * n, (0, -1), 0
+    for s in range(n):
+        if comp[s] != -1:
+            continue
+        comp[s], size, stack = c, 0, [s]
+        while stack:
+            v = stack.pop()
+            size += 1
+            for u, _ in adj[v]:
+                if comp[u] == -1:
+                    comp[u] = c
+                    stack.append(u)
+        if size > best[0]:
+            best = (size, c)
+        c += 1
+    main_idx = np.flatnonzero(np.array(comp) == best[1]) if n else np.array([], dtype=int)
+
+    bg = []
+    for sec in sections:
+        keep = sec[::3]
+        if keep[-1] != sec[-1]:
+            keep.append(sec[-1])
+        if len(keep) > 1:
+            bg.append({"path": [[round(lon[i], 4), round(lat[i], 4)] for i in keep]})
+
+    return RailGraph(uid=f"{n}-{len(edges)}", lat=np.array(lat), lon=np.array(lon),
+                     latl=lat, lonl=lon, adj=adj, main_idx=main_idx, background=bg)
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def load_rail():
+    """Graphe du réseau ferré exploité (None si indisponible)."""
+    rows, _ = fetch_records(RAIL_DATASET, None, "geo_shape,mnemo")
+    ops = [r for r in rows if str(r.get("mnemo") or "").upper().startswith("EXPLOIT")]
+    g = build_rail_graph(ops or rows)
+    return g if len(g.latl) else None
+
+
+@st.cache_resource(show_spinner=False, max_entries=4096)
+def snap(_g, uid, lat, lon):
+    """Sommet du réseau le plus proche d'une gare (None si > SNAP_MAX_KM)."""
+    idx = _g.main_idx
+    if not len(idx):
+        return None
+    dy = (_g.lat[idx] - lat) * 111.2
+    dx = (_g.lon[idx] - lon) * 111.2 * math.cos(math.radians(lat))
+    d2 = dx * dx + dy * dy
+    j = int(np.argmin(d2))
+    return int(idx[j]) if math.sqrt(d2[j]) <= SNAP_MAX_KM else None
+
+
+@st.cache_resource(show_spinner=False, max_entries=16)
+def sssp(_g, uid, src):
+    """Dijkstra depuis `src` : renvoie la liste des prédécesseurs (-1 = non atteint)."""
+    n = len(_g.adj)
+    dist = [math.inf] * n
+    prev = [-1] * n
+    dist[src] = 0.0
+    pq = [(0.0, src)]
+    while pq:
+        d, v = heapq.heappop(pq)
+        if d > dist[v]:
+            continue
+        for u, w in _g.adj[v]:
+            nd = d + w
+            if nd < dist[u]:
+                dist[u] = nd
+                prev[u] = v
+                heapq.heappush(pq, (nd, u))
+    return prev
+
+
+def build_chains(g, prev, src, dst_nodes):
+    """Fusionne les plus courts chemins src → destinations en tracés sans doublon.
+    Chaque tracé porte une épaisseur croissante avec le nombre de destinations desservies."""
+    usage = {}
+    for d in dst_nodes:
+        v = d
+        while v != src and v != -1:
+            usage[v] = usage.get(v, 0) + 1
+            v = prev[v]
+    emitted, out = set(), []
+
+    def flush(chain, u):
+        if len(chain) > 1:
+            out.append({"path": [[round(g.lonl[i], 4), round(g.latl[i], 4)] for i in chain],
+                        "w": round(min(1.6 + 1.1 * math.log2(max(u, 1)), 6.0), 2)})
+
+    for d in dst_nodes:
+        v = d
+        chain = [v]
+        u = usage.get(v, 1)
+        while v != src and v not in emitted:
+            emitted.add(v)
+            p = prev[v]
+            chain.append(p)
+            if p != src and usage.get(p, 0) != u:
+                flush(chain, u)
+                chain, u = [p], usage.get(p, 1)
+            v = p
+        flush(chain, u)
+    return out
+
+
+def route_paths(g, coords, pairs, anchors):
+    """Tracés réels (paths) et couples non routables (straight, paires de noms)."""
+    groups = {}
+    for r in pairs.itertuples():
+        if r.origine in coords and r.destination in coords:
+            a, o = (r.origine, r.destination) if r.origine in anchors else (r.destination, r.origine)
+            groups.setdefault(a, set()).add(o)
+    paths, straight = [], set()
+    for a, others in groups.items():
+        src = snap(g, g.uid, coords[a][0], coords[a][1])
+        prev = sssp(g, g.uid, src) if src is not None else None
+        dsts = []
+        for o in others:
+            n = snap(g, g.uid, coords[o][0], coords[o][1])
+            if prev is not None and n is not None and n != src and prev[n] != -1:
+                dsts.append(n)
+            else:
+                straight.add(frozenset((a, o)))
+        if dsts:
+            paths.extend(build_chains(g, prev, src, dsts))
+    return paths, straight
+
+
 # =============================================================== 4. AFFICHAGE
 CSS = """
 <style>
@@ -302,6 +459,8 @@ CSS = """
     border-radius:999px;padding:3px 13px;font-weight:700;font-size:.86rem;margin:3px 6px 3px 0}
 .legend{display:flex;gap:18px;font-size:.82rem;color:#475569;margin-top:6px;justify-content:flex-end}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.rail{display:inline-block;width:18px;height:4px;border-radius:2px;margin-right:6px;
+    vertical-align:middle;background:#3d2c8d}
 </style>"""
 
 esc = html.escape
@@ -417,6 +576,18 @@ def france_map(pairs, anchors, key, anchor_label, other_label):
     """pairs : DataFrame (origine, destination, n, premier). Renvoie la gare cliquée."""
     names = tuple(sorted(set(pairs["origine"]) | set(pairs["destination"])))
     coords, missing = resolve_all(names)
+
+    # Réseau ferré : tracé réel ; repli sur des lignes droites si indisponible.
+    rail, paths, straight = None, [], None
+    try:
+        with st.spinner("Calcul des tracés ferroviaires…"):
+            rail = load_rail()
+            if rail is not None:
+                paths, straight = route_paths(rail, coords, pairs, set(anchors))
+    except (requests.RequestException, ValueError, KeyError, TypeError, MemoryError):
+        rail, paths, straight = None, [], None
+    show_net = bool(rail) and st.session_state.get(f"{key}_net", False)
+
     pts, lines = [], []
     for n in names:
         if n in coords:
@@ -429,19 +600,29 @@ def france_map(pairs, anchors, key, anchor_label, other_label):
                         "r": 9000 if is_anchor else 6000})
     for r in pairs.itertuples():
         if r.origine in coords and r.destination in coords:
+            if straight is not None and frozenset((r.origine, r.destination)) not in straight:
+                continue  # déjà dessiné sur le tracé réel
             a, b = coords[r.origine], coords[r.destination]
-            lines.append({"name": f"{r.origine} → {r.destination}",
-                          "info": f"{r.n} train(s), 1er départ {r.premier}",
-                          "src": [a[1], a[0]], "dst": [b[1], b[0]], "w": 1 + min(r.n, 6)})
-    layers = [
-        pdk.Layer("LineLayer", id="lines", data=lines, get_source_position="src",
-                  get_target_position="dst", get_color=[120, 120, 130, 110],
-                  get_width="w", pickable=True),
-        pdk.Layer("ScatterplotLayer", id="stations", data=pts, get_position=["lon", "lat"],
-                  get_fill_color="color", get_radius="r", radius_min_pixels=5,
-                  pickable=True, stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1.5),
-    ]
-    deck = pdk.Deck(layers=layers, map_provider="carto", map_style=pdk.map_styles.CARTO_ROAD,
+            lines.append({"src": [a[1], a[0]], "dst": [b[1], b[0]], "w": 1 + min(r.n, 3)})
+
+    layers = []
+    if show_net:
+        layers.append(pdk.Layer("PathLayer", id="network", data=rail.background, get_path="path",
+                                get_color=[140, 150, 175, 90], get_width=1, width_units="pixels",
+                                width_min_pixels=1))
+    if paths:
+        layers.append(pdk.Layer("PathLayer", id="routes", data=paths, get_path="path",
+                                get_color=ROUTE_COLOR, get_width="w", width_units="pixels",
+                                width_min_pixels=1.5, cap_rounded=True, joint_rounded=True))
+    if lines:
+        layers.append(pdk.Layer("LineLayer", id="lines", data=lines, get_source_position="src",
+                                get_target_position="dst", get_color=[120, 120, 130, 90],
+                                get_width="w", width_units="pixels"))
+    layers.append(pdk.Layer("ScatterplotLayer", id="stations", data=pts, get_position=["lon", "lat"],
+                            get_fill_color="color", get_radius="r", radius_min_pixels=5,
+                            pickable=True, stroked=True, get_line_color=[255, 255, 255],
+                            line_width_min_pixels=1.5))
+    deck = pdk.Deck(layers=layers, map_provider="carto", map_style=pdk.map_styles.CARTO_LIGHT,
                     initial_view_state=pdk.ViewState(latitude=46.6, longitude=2.4, zoom=4.8),
                     tooltip={"text": "{name}\n{info}"})
     clicked = None
@@ -453,12 +634,20 @@ def france_map(pairs, anchors, key, anchor_label, other_label):
             clicked = objs[0].get("name")
     except TypeError:  # version de Streamlit sans sélection sur la carte
         stretch(st.pydeck_chart, deck)
+    rail_leg = "<span><span class='rail'></span>Tracé ferroviaire</span>" if paths else ""
     st.markdown(
-        f"<div class='legend'><span><span class='dot' style='background:#141414'></span>{anchor_label}</span>"
+        f"<div class='legend'>{rail_leg}"
+        f"<span><span class='dot' style='background:#141414'></span>{anchor_label}</span>"
         f"<span><span class='dot' style='background:#0d6efd'></span>{other_label}</span></div>",
         unsafe_allow_html=True)
-    st.caption("Lignes droites = représentation simplifiée, pas le tracé ferroviaire réel. "
-               "Cliquez sur une gare pour filtrer les résultats.")
+    if rail is not None:
+        st.toggle("Afficher tout le réseau ferré", key=f"{key}_net")
+        st.caption("Tracé = plus court chemin sur le réseau ferré national (SNCF Réseau, précision "
+                   "~100 m) ; le parcours réel d'un train peut différer. Cliquez sur une gare "
+                   "pour filtrer les résultats.")
+    else:
+        st.caption("Tracé ferroviaire indisponible : lignes droites = représentation simplifiée. "
+                   "Cliquez sur une gare pour filtrer les résultats.")
     if missing:
         with st.expander(f"{len(missing)} gare(s) non localisée(s) sur la carte"):
             st.write(", ".join(missing))
